@@ -533,10 +533,18 @@ function initGL(){
      if(uMode>3.5){vec4 t=texture2D(uTex,vT);base=pow(t.rgb,vec3(2.2));a=t.a;}
      col=base*(.8+.4*nd)+vec3(.08)*pow(nh,60.);}
    gl_FragColor=vec4(pow(col,vec3(1./2.2)),a);}`;
-  const sh=(t,s)=>{const x=gl.createShader(t);gl.shaderSource(x,s);gl.compileShader(x);return x;};
+  const sh=(type,source)=>{
+    const shader=gl.createShader(type);
+    gl.shaderSource(shader,source);
+    gl.compileShader(shader);
+    if(!gl.getShaderParameter(shader,gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(shader) || "WebGL shader compilation failed");
+    }
+    return shader;
+  };
   PG=gl.createProgram();gl.attachShader(PG,sh(gl.VERTEX_SHADER,vs));gl.attachShader(PG,sh(gl.FRAGMENT_SHADER,fs));
   gl.bindAttribLocation(PG,0,"aP");gl.bindAttribLocation(PG,1,"aN");gl.bindAttribLocation(PG,2,"aT");gl.linkProgram(PG);
-  if(!gl.getProgramParameter(PG,gl.LINK_STATUS)){GL=null;return;}
+  if(!gl.getProgramParameter(PG,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(PG) || "WebGL program linking failed");
   ["uM","uR","uL","uV","uMode","uC","uTex"].forEach(k=>U[k]=gl.getUniformLocation(PG,k));
   const buf=(arr,tg,us)=>{const b=gl.createBuffer();gl.bindBuffer(tg,b);gl.bufferData(tg,arr,us||gl.STATIC_DRAW);return b;};
   const mesh=(P,N,T,I,mat)=>({p:buf(P,gl.ARRAY_BUFFER),n:N&&buf(N,gl.ARRAY_BUFFER),t:T&&buf(T,gl.ARRAY_BUFFER),i:buf(I,gl.ELEMENT_ARRAY_BUFFER),cnt:I.length,mat});
@@ -598,6 +606,95 @@ function renderGL(bx,by,dip,sx,sy,spin){
   if(G.tex){gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,G.tex);gl.enable(gl.POLYGON_OFFSET_FILL);gl.polygonOffset(-1,-1);drawMesh(G.ball[1],BM,4);gl.disable(gl.POLYGON_OFFSET_FILL);}
 }
 
+/* ---------- Canvas renderer for browsers without WebGL ---------- */
+let canvasTrampoline;
+function drawCanvasTrampoline(c, dip) {
+  if (!canvasTrampoline) {
+    const { json, acc } = parseGLB(GLB_T);
+    const meshes = json.nodes.filter(node => node.mesh != null).flatMap(node => {
+      const matrix = mul(mul(Sc(K,K,K),Tr(0,-YOFF,0)),trs(node.translation,node.rotation,node.scale));
+      return json.meshes[node.mesh].primitives.map(primitive => ({
+        matrix,
+        positions: acc(primitive.attributes.POSITION),
+        indices: acc(primitive.indices),
+        morph: primitive.targets ? acc(primitive.targets[0].POSITION) : null
+      }));
+    });
+    const layer = document.createElement("canvas");
+    layer.width = W;
+    layer.height = H;
+    canvasTrampoline = { layer, meshes, viewKey: "" };
+  }
+  const { layer, meshes } = canvasTrampoline;
+  const viewKey = [view.yaw,view.pitch,dip].join("/");
+  if (viewKey !== canvasTrampoline.viewKey) {
+    canvasTrampoline.viewKey = viewKey;
+    const drawing = layer.getContext("2d");
+    drawing.clearRect(0,0,W,H);
+    const faces = [];
+    const weight = dip / (DEPTH*K);
+    for (const {matrix:m,positions,indices,morph} of meshes) {
+      const points = [];
+      for (let i=0; i<positions.length; i+=3) {
+        const x = positions[i] + (morph ? morph[i]*weight : 0);
+        const y = positions[i+1] + (morph ? morph[i+1]*weight : 0);
+        const z = positions[i+2] + (morph ? morph[i+2]*weight : 0);
+        points.push(proj(m[0]*x+m[4]*y+m[8]*z+m[12],
+                         m[1]*x+m[5]*y+m[9]*z+m[13],
+                         m[2]*x+m[6]*y+m[10]*z+m[14]));
+      }
+      for (let i=0; i<indices.length; i+=3) {
+        const a=points[indices[i]], b=points[indices[i+1]], p=points[indices[i+2]];
+        const area=(b.x-a.x)*(p.y-a.y)-(p.x-a.x)*(b.y-a.y);
+        if (area >= 0 && !morph) continue;
+        const light=morph ? 23 : 20+Math.min(19,Math.round(Math.abs(area)/3));
+        faces.push({a,b,p,depth:(a.d+b.d+p.d)/3,light,morph});
+      }
+    }
+    faces.sort((a,b)=>a.depth-b.depth);
+    drawing.lineWidth=.6;
+    for (const {a,b,p,light,morph} of faces) {
+      drawing.fillStyle=drawing.strokeStyle=morph ? "hsl(215, 15%, 23%)" : `hsl(215, 18%, ${light}%)`;
+      drawing.beginPath();
+      drawing.moveTo(a.x,a.y);
+      drawing.lineTo(b.x,b.y);
+      drawing.lineTo(p.x,p.y);
+      drawing.closePath();
+      drawing.fill();
+      drawing.stroke();
+    }
+  }
+  c.drawImage(layer,0,0);
+}
+
+function drawCanvasBall(c,bx,by,sx,sy,spin) {
+  const {x,y,k}=proj(bx,by,0);
+  c.save();
+  c.translate(x,y);
+  c.scale(R*k*sx,R*k*sy);
+  const light=c.createRadialGradient(-.35,-.42,.08,0,0,1);
+  light.addColorStop(0,"#a8e1ff");
+  light.addColorStop(.45,"#399cfd");
+  light.addColorStop(1,"#104586");
+  c.fillStyle=light;
+  c.beginPath();
+  c.arc(0,0,1,0,2*Math.PI);
+  c.fill();
+  c.clip();
+  c.rotate(spin);
+  c.strokeStyle="#173b63";
+  c.lineWidth=.045;
+  c.beginPath();
+  c.moveTo(-1,0);
+  c.quadraticCurveTo(0,.25,1,0);
+  c.moveTo(0,-1);
+  c.quadraticCurveTo(-.38,0,0,1);
+  c.moveTo(-.64,-.77);
+  c.bezierCurveTo(.12,-.55,.18,.55,-.64,.77);
+  c.stroke();
+  c.restore();
+}
+
 /* ---------- SCENE (GL model + 2D overlay) ---------- */
 function drawScene(t){
   const c=setup(scene,W,H), st=state(t), {s,vx,vy,vyo,th,thOut,dipMax,D}=M;
@@ -605,8 +702,13 @@ function drawScene(t){
   if(st.ph===1){dip=D>0?st.d/D*dipMax:0;hpx=-dip;}
   const sq=dip/dipMax||0, stretch=st.ph!==1?clamp(Math.abs(st.vUp)/14,0,.07):0;
   const sx2=1+.14*sq-stretch*.6, sy2=1-.14*sq+stretch, by=hpx+R*sy2;
-  renderGL(bx,by,dip,sx2,sy2,-t*vx*.9);
-  if(!GL)pill(c,"อุปกรณ์นี้ไม่รองรับ WebGL จึงแสดงโมเดล 3D ไม่ได้",W/2,H/2,"#b91c1c",14,"center");
+  const spin=-t*vx*.9;
+  if(GL && !GL.isContextLost()) {
+    renderGL(bx,by,dip,sx2,sy2,spin);
+  } else {
+    drawCanvasTrampoline(c,dip);
+    drawCanvasBall(c,bx,by,sx2,sy2,spin);
+  }
   /* guides: normal, parabolas, angle arcs */
   let pts;
   c.save();c.setLineDash([5,6]);c.lineWidth=1.3;c.strokeStyle="#64748b";path(c,[[0,0,0],[0,215,0]]);
@@ -705,7 +807,13 @@ angR.addEventListener("input",()=>{ang.value=angR.value;warn.textContent=hintTex
 $("playBtn").addEventListener("click",play);
 $("resetBtn").addEventListener("click",()=>{vin.value=6;ang.value=30;angR.value=30;ee.value=.8;dtI.value=200;mass.value=1;slow.value=.5;warn.textContent=hintText;reset();});
 window.addEventListener("resize",()=>frame(clock));
-initGL();
+try {
+  initGL();
+} catch(error) {
+  GL=null;
+  console.warn("Using Canvas rendering for the 3D simulation",error);
+}
+glc.addEventListener("webglcontextlost",()=>frame(clock));
 reset();
 })();
 </script>
