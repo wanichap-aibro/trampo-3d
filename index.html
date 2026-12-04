@@ -667,43 +667,117 @@ function drawCanvasTrampoline(c, dip) {
   c.drawImage(layer,0,0);
 }
 
+let canvasBall;
+function loadCanvasBall() {
+  const {json, buf, acc} = parseGLB(GLB_B);
+  const node = json.nodes[0];
+  const primitives = json.meshes[0].primitives;
+  const isTextured = primitive => json.materials[primitive.material].pbrMetallicRoughness.baseColorTexture;
+  const solid = primitives.find(primitive => !isTextured(primitive));
+  const decal = primitives.find(isTextured);
+  const positions = acc(solid.attributes.POSITION);
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  for (let i=0; i<positions.length; i++) {
+    const axis = i%3;
+    min[axis] = Math.min(min[axis], positions[i]);
+    max[axis] = Math.max(max[axis], positions[i]);
+  }
+  const center = min.map((value,axis)=>(value+max[axis])/2);
+  const scale = K*node.scale[0];
+  R = (max[0]-min[0])*scale/2;
+  const model = mul(Sc(scale,scale,scale),mul(trs([0,0,0],node.rotation),Tr(-center[0],-center[1],-center[2])));
+  const imageInfo = json.images[json.textures[isTextured(decal).index].source];
+  const bufferView = json.bufferViews[imageInfo.bufferView];
+  const texture = new Image();
+  const start = bufferView.byteOffset || 0;
+  const url = URL.createObjectURL(new Blob([new Uint8Array(buf,start,bufferView.byteLength)], {type:imageInfo.mimeType}));
+  texture.onload = () => { URL.revokeObjectURL(url); frame(clock); };
+  texture.onerror = () => URL.revokeObjectURL(url);
+  texture.src = url;
+  return {
+    model, texture, positions, indices:acc(solid.indices),
+    decalPositions:acc(decal.attributes.POSITION), decalUV:acc(decal.attributes.TEXCOORD_0),
+    decalIndices:acc(decal.indices)
+  };
+}
+
 function drawCanvasBall(c,bx,by,sx,sy,spin) {
-  const {x,y,k}=proj(bx,by,0);
-  c.save();
-  c.translate(x,y);
-  c.scale(R*k*sx,R*k*sy);
-  const light=c.createRadialGradient(-.35,-.42,.08,0,0,1);
+  const {model,texture,positions,indices,decalPositions,decalUV,decalIndices} = canvasBall;
+  const m = mul(Tr(bx,by,0),mul(Sc(sx,sy,1),mul(Rz(spin),model)));
+  const projectVertices = vertices => {
+    const points = [];
+    for (let i=0; i<vertices.length; i+=3) {
+      const x=vertices[i], y=vertices[i+1], z=vertices[i+2];
+      points.push(proj(m[0]*x+m[4]*y+m[8]*z+m[12],
+                       m[1]*x+m[5]*y+m[9]*z+m[13],
+                       m[2]*x+m[6]*y+m[10]*z+m[14]));
+    }
+    return points;
+  };
+  const visible = (a,b,p) => (b.x-a.x)*(p.y-a.y) < (p.x-a.x)*(b.y-a.y);
+  const addFace = (a,b,p) => {
+    c.moveTo(a.x,a.y);
+    c.lineTo(b.x,b.y);
+    c.lineTo(p.x,p.y);
+    c.closePath();
+  };
+  const points = projectVertices(positions);
+  const {x,y,k} = proj(bx,by,0);
+  const radius = R*k;
+  const light = c.createRadialGradient(x-radius*.32,y-radius*.38,radius*.07,x,y,radius*1.12);
   light.addColorStop(0,"#a8e1ff");
   light.addColorStop(.45,"#399cfd");
   light.addColorStop(1,"#104586");
-  c.fillStyle=light;
+  c.save();
+  c.fillStyle = light;
   c.beginPath();
-  c.arc(0,0,1,0,2*Math.PI);
+  for (let i=0; i<indices.length; i+=3) {
+    const a=points[indices[i]], b=points[indices[i+1]], p=points[indices[i+2]];
+    if (visible(a,b,p)) addFace(a,b,p);
+  }
   c.fill();
   c.clip();
-  c.rotate(spin);
-  c.strokeStyle="#173b63";
-  c.lineWidth=.045;
-  c.beginPath();
-  c.moveTo(-1,0);
-  c.quadraticCurveTo(0,.25,1,0);
-  c.moveTo(0,-1);
-  c.quadraticCurveTo(-.38,0,0,1);
-  c.moveTo(-.64,-.77);
-  c.bezierCurveTo(.12,-.55,.18,.55,-.64,.77);
-  c.stroke();
+
+  if (texture.naturalWidth) {
+    const decalPoints = projectVertices(decalPositions);
+    const width = texture.naturalWidth, height = texture.naturalHeight;
+    for (let i=0; i<decalIndices.length; i+=3) {
+      const ia=decalIndices[i], ib=decalIndices[i+1], ip=decalIndices[i+2];
+      const a=decalPoints[ia], b=decalPoints[ib], p=decalPoints[ip];
+      if (!visible(a,b,p)) continue;
+      const u = decalUV[ia*2]*width, v = decalUV[ia*2+1]*height;
+      const du1=decalUV[ib*2]*width-u, dv1=decalUV[ib*2+1]*height-v;
+      const du2=decalUV[ip*2]*width-u, dv2=decalUV[ip*2+1]*height-v;
+      const det=du1*dv2-du2*dv1;
+      if (Math.abs(det)<1e-8) continue;
+      // Map the three source texture coordinates to their projected screen points.
+      const ax=((b.x-a.x)*dv2-(p.x-a.x)*dv1)/det;
+      const ay=((b.y-a.y)*dv2-(p.y-a.y)*dv1)/det;
+      const bx=((p.x-a.x)*du1-(b.x-a.x)*du2)/det;
+      const by=((p.y-a.y)*du1-(b.y-a.y)*du2)/det;
+      c.save();
+      c.beginPath();
+      addFace(a,b,p);
+      c.clip();
+      c.transform(ax,ay,bx,by,a.x-ax*u-bx*v,a.y-ay*u-by*v);
+      c.drawImage(texture,0,0);
+      c.restore();
+    }
+  }
   c.restore();
 }
 
 /* ---------- SCENE (GL model + 2D overlay) ---------- */
 function drawScene(t){
+  const useWebGL = GL && !GL.isContextLost();
+  if (!useWebGL && !canvasBall) canvasBall = loadCanvasBall();
   const c=setup(scene,W,H), st=state(t), {s,vx,vy,vyo,th,thOut,dipMax,D}=M;
   const bx=st.x*s; let hpx=st.h*s,dip=0;
   if(st.ph===1){dip=D>0?st.d/D*dipMax:0;hpx=-dip;}
   const sq=dip/dipMax||0, stretch=st.ph!==1?clamp(Math.abs(st.vUp)/14,0,.07):0;
   const sx2=1+.14*sq-stretch*.6, sy2=1-.14*sq+stretch, by=hpx+R*sy2;
   const spin=-t*vx*.9;
-  if(GL && !GL.isContextLost()) {
+  if(useWebGL) {
     renderGL(bx,by,dip,sx2,sy2,spin);
   } else {
     drawCanvasTrampoline(c,dip);
